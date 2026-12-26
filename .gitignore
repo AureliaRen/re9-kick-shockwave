@@ -1,0 +1,5 @@
+*.log
+reframework/data/
+*.zip
+.DS_Store
+Thumbs.db
