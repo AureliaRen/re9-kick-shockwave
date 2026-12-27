@@ -1,32 +1,30 @@
 -- ============================================================================
--- Kick Shockwave (Melee AoE) v1.2.0
--- A REFramework Lua mod for Resident Evil Requiem (RE9).
+-- Kick Shockwave (Melee AoE) v1.3.0
+-- A REFramework Lua mod for Resident Evil Requiem (RE9). MIT License.
 --
--- Effect: when a melee kick connects on an enemy, additional enemies within a
--- configurable cone/range around you take damage AND the kick's native hit
--- reaction (knockback + stagger/knockdown) through the enemy's own
--- CharacterActionBlackboardUnit.ActionRequester.
+-- Effect: when a melee kick connects on an enemy, additional enemies inside a
+-- configurable radius / cone take damage and a native hit reaction. Lethal AoE
+-- damage is held back to leave 1 HP so the target can play the reaction
+-- (native launch if available, otherwise Push_Down knockback); the remaining
+-- damage lands after death_delay_frames. If every native action request fails,
+-- a short positional shove is used as a last-resort fallback.
 --
--- How the native reaction is found (verified in-game with RE9 probes):
--- - Kicks do NOT go through HitController.requestDamage; that path is unused.
--- - The damage pipeline assigns an app.ActionData (e.g. Damage.Push_Down,
---   Damage.LeftLeg) to the primary victim. We hook onAttackFinal to capture
---   that ActionData's NameHash, or read it from the primary victim's current
---   action state.
--- - On each extra enemy we call
---       updater:get_ActionBlackboardUnit():get_ActionRequester():entryForceVolatile(nameHash)
---   which makes the enemy play the real hit reaction with its built-in root
---   motion (knockback) and knockdown/stagger. HP damage is applied separately
---   with HitPoint.addDamageHitPoint / addDamageReactionHP.
--- - Optional positional shove remains only as a fallback if the action request
---   fails (off by default).
+-- How it works (verified in-game):
+-- - Kicks do not go through HitController.requestDamage. The primary victim's
+--   damage pipeline assigns an app.ActionData; onAfterCheckAttackHit and
+--   onAttackFinal capture it and tell us who was kicked.
+-- - Each extra enemy gets HitPoint.addDamageHitPoint / addDamageReactionHP and
+--   ActionRequester.entryForceVolatile(nameHash): the game's own hit reaction
+--   with root motion, stagger and knockdown.
+-- - Shove fallback only moves the enemy transform when native reactions fail.
 --
 -- Settings: REFramework overlay (Insert) -> Script Generated UI -> Kick Shockwave
+--           (or a standalone REFramework window; see "Standalone window")
 -- ============================================================================
 if reframework:get_game_name() ~= "re9" then return end
 
 local MOD_NAME = "Kick Shockwave"
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 local CONFIG_FILE = "KickShockwave.json"
 
 local cfg = {
@@ -38,10 +36,13 @@ local cfg = {
     max_targets = 15,
     delay_frames = 0,
     knockback = true,
-    shove = false,
     shove_distance = 1.5,
     shove_frames = 12,
     debug_log = false,
+    death_delay_frames = 24,
+    launch_prefer = true,
+    ui_lang = "zh",
+    standalone_window = false,
 }
 
 local function clamp(v, lo, hi)
@@ -62,10 +63,13 @@ local function load_cfg()
         if type(d.max_targets) == "number" then cfg.max_targets = math.floor(clamp(d.max_targets, 1, 60)) end
         if type(d.delay_frames) == "number" then cfg.delay_frames = math.floor(clamp(d.delay_frames, 0, 30)) end
         if type(d.knockback) == "boolean" then cfg.knockback = d.knockback end
-        if type(d.shove) == "boolean" then cfg.shove = d.shove end
         if type(d.shove_distance) == "number" then cfg.shove_distance = clamp(d.shove_distance, 0, 5) end
         if type(d.shove_frames) == "number" then cfg.shove_frames = math.floor(clamp(d.shove_frames, 1, 60)) end
         if type(d.debug_log) == "boolean" then cfg.debug_log = d.debug_log end
+        if type(d.death_delay_frames) == "number" then cfg.death_delay_frames = math.floor(clamp(d.death_delay_frames, 0, 120)) end
+        if d.ui_lang == "en" or d.ui_lang == "zh" then cfg.ui_lang = d.ui_lang end
+        if type(d.standalone_window) == "boolean" then cfg.standalone_window = d.standalone_window end
+        if type(d.launch_prefer) == "boolean" then cfg.launch_prefer = d.launch_prefer end
     end
 end
 
@@ -118,8 +122,8 @@ pcall(function()
     for _, f in ipairs(td:get_fields()) do
         local n = f:get_name()
         if n:lower():find("kick", 1, true) then
-            local obj = f:get_data(nil)
-            local h = obj and mc(obj, "get_Hash")
+            local okd, obj = pcall(function() return f:get_data(nil) end)
+            local h = okd and obj and mc(obj, "get_Hash")
             if type(h) == "number" then kick_hashes[h % 4294967296] = n end
         end
     end
@@ -141,6 +145,20 @@ end
 -- ============================================================================
 local PUSH_DOWN_HASH = 3643131775 -- Damage.Push_Down (verified via probe)
 local pushdown_nh = nil
+local launch_nh = nil -- { nh, rank, name, hash }：优先踹飞（BlowAway > FatalKick > Kick_Morph > HeavyDown > KnockBack）
+local LAUNCH_RANKS = {
+    { "blowaway", 1 }, { "fatalkick", 2 }, { "kick_morph", 3 },
+    { "heavydown", 4 }, { "knockback", 5 }, { "fataldown", 6 },
+}
+local function launch_rank(name)
+    if not name then return 99 end
+    local low = tostring(name):lower()
+    for _, r in ipairs(LAUNCH_RANKS) do
+        if low:find(r[1], 1, true) then return r[2] end
+    end
+    return 99
+end
+local function is_launch_name(name) return launch_rank(name) < 99 end
 
 local function scan_action_table(tname)
     local td = sdk.find_type_definition(tname)
@@ -152,14 +170,18 @@ local function scan_action_table(tname)
         local okd, obj = pcall(function() return f:get_data(nil) end)
         if okd and obj then
             local h = mc(obj, "get_Hash")
-            if type(h) == "number" then
-                h = h % 4294967296
-                local low = n:lower()
-                if h == PUSH_DOWN_HASH then
-                    pushdown_nh = obj
-                    plog(string.format("native reaction table: %s.%s -> %d (Push_Down)", tname, n, h))
-                elseif low:find("push", 1, true) and low:find("down", 1, true) then
-                    plog(string.format("native reaction candidate: %s.%s -> %d", tname, n, h))
+            if type(h) == "number" then h = h % 4294967296 end
+            local an = mc(obj, "get_ActionName")
+            local nh_obj = mc(obj, "getActionNameHash")
+            local label = tostring(an or n)
+            if h == PUSH_DOWN_HASH or label:lower():find("push_down", 1, true) then
+                pushdown_nh = nh_obj or obj
+                plog(string.format("native reaction table: %s.%s -> %s (Push_Down)", tname, n, tostring(h)))
+            elseif is_launch_name(label) and nh_obj then
+                local rk = launch_rank(label)
+                if not launch_nh or rk < launch_nh.rank then
+                    launch_nh = { nh = nh_obj, rank = rk, name = label, hash = h }
+                    plog(string.format("native launch reaction: %s -> %s (rank %d)", label, tostring(h), rk))
                 end
             end
         end
@@ -174,7 +196,9 @@ for _, t in ipairs({
     pcall(scan_action_table, t)
 end
 if not pushdown_nh then plog("native reaction table: Push_Down not found statically; will use captured DamageAction") end
+if not launch_nh then plog("native launch reaction: no static launch action; will use captured DamageAction") end
 
+local frame = 0
 local captured_actions = {}
 local function remember_damage_action(da)
     if not da then return end
@@ -198,10 +222,20 @@ local function find_ctx_by_go(cm, go)
     return nil
 end
 
-local function pick_reaction_nh(job, cm)
-    if pushdown_nh then return pushdown_nh, "static Push_Down" end
+-- Only two kinds of native reactions are allowed: a launch action if the game
+-- exposes one, otherwise the Push_Down knockback. Returns an ordered list of
+-- { tier = "launch"|"knockback", nh = ..., label = ... }.
+local function build_reaction_candidates(job, cm)
+    local out, seen = {}, {}
+    local function add(tier, nh, label, key)
+        if not nh then return end
+        key = key or tostring(nh)
+        if seen[key] then return end
+        seen[key] = true
+        out[#out + 1] = { tier = tier, nh = nh, label = label }
+    end
     local pctx = find_ctx_by_go(cm, job.go)
-    local primary_act, primary_hash = nil, nil
+    local primary_act, primary_hash, primary_name, primary_nh = nil, nil, nil, nil
     if pctx then
         local upd = mc(pctx, "get_CharacterUpdaterBase")
         local unit = upd and mc(upd, "get_ActionBlackboardUnit")
@@ -209,47 +243,58 @@ local function pick_reaction_nh(job, cm)
         primary_act = state and mc(state, "get_Action")
         local h = primary_act and mc(primary_act, "get_Hash")
         primary_hash = tonumber(h)
-        if primary_hash == PUSH_DOWN_HASH then return primary_act, "primary Push_Down" end
+        primary_name = primary_act and mc(primary_act, "get_ActionName")
+        primary_nh = primary_act and (mc(primary_act, "getActionNameHash") or primary_act)
     end
     local kf = job.kick_frame
-    local best = nil
+    -- Tier 1: native launch (name must match BlowAway / FatalKick / Kick_Morph / HeavyDown / KnockBack / FatalDown)
+    if cfg.launch_prefer then
+        local flies = {}
+        for _, a in ipairs(captured_actions) do
+            if a.frame >= kf - 2 and a.frame <= kf + 4 and a.nh and is_launch_name(a.name) then
+                flies[#flies + 1] = a
+            end
+        end
+        table.sort(flies, function(x, y) return launch_rank(x.name) < launch_rank(y.name) end)
+        for _, a in ipairs(flies) do
+            local key = (a.hash and a.hash ~= 0) and ("h:" .. tostring(a.hash)) or nil
+            add("launch", a.nh, tostring(a.name) .. " #" .. tostring(a.hash), key)
+        end
+        if is_launch_name(primary_name) and primary_nh then add("launch", primary_nh, tostring(primary_name) .. " (primary)") end
+        if launch_nh then add("launch", launch_nh.nh, tostring(launch_nh.name) .. " #" .. tostring(launch_nh.hash) .. " (static)", "h:" .. tostring(launch_nh.hash)) end
+    end
+    -- Tier 2: native Push_Down knockback (primary is using it -> captured push/down action -> static Damage_Push_Down)
+    if primary_hash == PUSH_DOWN_HASH and primary_nh then add("knockback", primary_nh, "primary Push_Down", "h:" .. tostring(PUSH_DOWN_HASH)) end
     for _, a in ipairs(captured_actions) do
         if a.frame >= kf - 2 and a.frame <= kf + 4 and a.nh and a.name then
             local low = a.name:lower()
-            if low:find("push", 1, true) or low:find("down", 1, true) then best = a end
-        end
-    end
-    if not best then
-        for _, a in ipairs(captured_actions) do
-            if a.frame >= kf - 2 and a.frame <= kf + 4 and a.nh and a.name then
-                if a.name:sub(1, 7) == "Damage." and a.name ~= "Damage.Kick" then best = a end
+            if low:find("push", 1, true) or low:find("down", 1, true) then
+                local key = (a.hash and a.hash ~= 0) and ("h:" .. tostring(a.hash)) or nil
+                add("knockback", a.nh, tostring(a.name) .. " #" .. tostring(a.hash), key)
             end
         end
     end
-    if not best then
-        for _, a in ipairs(captured_actions) do
-            if a.frame >= kf - 2 and a.frame <= kf + 4 and a.nh and a.name and a.name:sub(1, 7) == "Damage." then best = a end
-        end
-    end
-    if best then return best.nh, "captured " .. tostring(best.name) .. " #" .. tostring(best.hash) end
-    if primary_act then return primary_act, "primary current #" .. tostring(primary_hash) end
-    return nil, "none"
+    if pushdown_nh then add("knockback", pushdown_nh, "Push_Down #" .. tostring(PUSH_DOWN_HASH), "h:" .. tostring(PUSH_DOWN_HASH)) end
+    return out
 end
 
 -- ============================================================================
 -- AoE application
 -- ============================================================================
 local last_summary = "No kicks connected yet"
-local pending = nil
-local frame = 0
+local was_enabled = true
+local pending_jobs = {}
 local last_trigger_frame = -999
+local last_hook_error_frame = -999
 local hooked = false
 local hooked_final = false
 local shoves = {}
 local check_targets = {}
+local pending_deaths = {}
 
 local function apply_aoe(job)
     if not cfg.enabled then return end
+    if not job.go then plog("Skipped: primary victim unavailable"); return end
     local g, cm = get_player_go_and_mgr()
     local p = g and world_pos(g)
     local ox = (p and p.x) or job.px
@@ -282,7 +327,7 @@ local function apply_aoe(job)
     for i = 0, math.min(count, 300) - 1 do
         local ectx = list and mc(list, "get_Item", i) or (cm and mc(cm, "get_EnemyContext", i))
         local ego = ectx and mc(ectx, "get_GameObject")
-        if ego and (not job.go or ego:get_address() ~= job.go:get_address()) then
+        if ego and ego:get_address() ~= job.go:get_address() then
             local ep = world_pos(ego)
             if ep then
                 local dx, dz = ep.x - ox, ep.z - oz
@@ -306,44 +351,77 @@ local function apply_aoe(job)
 
     local dmg = math.floor(cfg.damage)
     local wince = math.floor(cfg.wince)
-    local reaction_nh, reaction_src = nil, "disabled"
-    if cfg.knockback then reaction_nh, reaction_src = pick_reaction_nh(job, cm) end
-    if cfg.debug_log then plog(string.format("reaction source: %s (nh=%s)", tostring(reaction_src), tostring(reaction_nh ~= nil))) end
+    local reaction_cands, reaction_note = {}, "disabled"
+    if cfg.knockback then
+        reaction_cands = build_reaction_candidates(job, cm)
+        if #reaction_cands > 0 then
+            local names = {}
+            for _, rc in ipairs(reaction_cands) do names[#names + 1] = rc.tier .. ":" .. rc.label end
+            reaction_note = table.concat(names, " > ")
+        else
+            reaction_note = cfg.shove_distance > 0 and "none (fallback shove only)" or "none"
+        end
+    end
+    if cfg.debug_log then plog("reaction candidates: " .. tostring(reaction_note)) end
 
     local hits = 0
     local info = {}
     local action_used = 0
+    local launch_used = 0
+    local knock_used = 0
+    local shove_used = 0
     for _, c in ipairs(cands) do
         if hits >= cfg.max_targets then break end
         local hp, cur = c.hp, c.cur
-        if dmg > 0 then
-            pcall(function() return hp:call("addDamageHitPoint(System.Int32, System.Boolean, System.Boolean)", dmg, false, false) end)
+        -- Lethal AoE damage is explicitly clamped to leave 1 HP so the target can play
+        -- the launch/knockback reaction. The rest is queued in pending_deaths and
+        -- applied after death_delay_frames.
+        local lethal = (cfg.knockback and dmg > 0 and cur > 0 and dmg >= cur and cfg.death_delay_frames > 0)
+        local first_dmg = lethal and (cur - 1) or dmg
+        if first_dmg > 0 then
+            pcall(function() return hp:call("addDamageHitPoint(System.Int32, System.Boolean, System.Boolean)", first_dmg, false, false) end)
         end
         if wince > 0 then
             pcall(function() return hp:call("addDamageReactionHP(System.Int32, System.Boolean, System.Boolean)", wince, false, false) end)
         end
-        local after = tonumber(mc(hp, "get_CurrentHitPoint")) or cur
+        local after = tonumber(mc(hp, "get_CurrentHitPoint"))
+        if after == nil then after = math.max(0, cur - first_dmg) end
+        if lethal and after > 0 then
+            -- Base the finishing hit on HP actually removed, not on the configured number.
+            local dealt = math.max(0, cur - after)
+            pending_deaths[#pending_deaths + 1] = {
+                hp = hp, remaining = math.max(1, dmg - dealt), at = frame + cfg.death_delay_frames,
+                label = string.format("%.1fm", c.d), attempts = 0,
+            }
+        end
         local mode = "damage"
         local action_ok = false
-        if cfg.knockback and after > 0 and reaction_nh then
+        if cfg.knockback and after > 0 and #reaction_cands > 0 then
             local upd = mc(c.ectx, "get_CharacterUpdaterBase")
             local unit = upd and mc(upd, "get_ActionBlackboardUnit")
             local req = unit and mc(unit, "get_ActionRequester")
             if req then
-                local ok_call, ret = pcall(req.call, req, "entryForceVolatile", reaction_nh)
-                if ok_call and ret == true then
-                    action_ok = true
-                    action_used = action_used + 1
-                    mode = "native-knockback"
-                    check_targets[#check_targets + 1] = { ctx = c.ectx, label = string.format("%.1fm", c.d), at = frame + 6 }
-                elseif cfg.debug_log then
-                    plog(string.format("action request failed for %.1fm target: ok=%s ret=%s", c.d, tostring(ok_call), tostring(ret)))
+                for _, rc in ipairs(reaction_cands) do
+                    local ok_call, ret = pcall(req.call, req, "entryForceVolatile", rc.nh)
+                    if ok_call and ret == true then
+                        action_ok = true
+                        action_used = action_used + 1
+                        if rc.tier == "launch" then launch_used = launch_used + 1 else knock_used = knock_used + 1 end
+                        mode = rc.tier .. ":" .. rc.label
+                        if cfg.debug_log then
+                            check_targets[#check_targets + 1] = { ctx = c.ectx, label = string.format("%.1fm", c.d), at = frame + 6 }
+                        end
+                        break
+                    elseif cfg.debug_log then
+                        plog(string.format("action request failed for %.1fm target: [%s %s] ok=%s ret=%s", c.d, rc.tier, rc.label, tostring(ok_call), tostring(ret)))
+                    end
                 end
             elseif cfg.debug_log then
                 plog(string.format("action request skipped for %.1fm target: requester missing", c.d))
             end
         end
-        if not action_ok and cfg.shove and after > 0 and cfg.shove_distance > 0 then
+        if cfg.knockback and not action_ok and after > 0 and cfg.shove_distance > 0 then
+            -- Every native reaction request failed: push the enemy back by shove_distance as a fallback.
             local ddx, ddz = c.ep.x - ox, c.ep.z - oz
             local dl = math.sqrt(ddx*ddx + ddz*ddz)
             if dl > 0.05 then ddx, ddz = ddx / dl, ddz / dl
@@ -351,15 +429,21 @@ local function apply_aoe(job)
             if ddx ~= 0 or ddz ~= 0 then
                 local addr = c.ego:get_address()
                 for i = #shoves, 1, -1 do if shoves[i].addr == addr then table.remove(shoves, i) end end
-                shoves[#shoves + 1] = { go = c.ego, addr = addr, sx = c.ep.x, sy = c.ep.y, sz = c.ep.z, dx = ddx, dz = ddz, dist = cfg.shove_distance, total = math.max(1, math.floor(cfg.shove_frames)), t = 0 }
-                mode = "fallback+shove"
+                shoves[#shoves + 1] = { go = c.ego, hp = hp, addr = addr, sx = c.ep.x, sy = c.ep.y, sz = c.ep.z, dx = ddx, dz = ddz, dist = cfg.shove_distance, total = math.max(1, math.floor(cfg.shove_frames)), t = 0 }
+                mode = "shove-fallback"
+                shove_used = shove_used + 1
             end
         end
         hits = hits + 1
-        if cfg.debug_log then info[#info + 1] = string.format("%.1fm:%d->%s(%s)", c.d, cur, tostring(after), mode) end
+        if cfg.debug_log then info[#info + 1] = string.format("%.1fm:%.0f->%s(%s)", c.d, cur, tostring(after), mode) end
     end
 
-    local mode_txt = cfg.knockback and ("knockback " .. action_used .. "/" .. hits) or "damage only"
+    local mode_txt
+    if cfg.knockback then
+        mode_txt = string.format("native %d/%d (launch %d, knockback %d, shove %d)", action_used, hits, launch_used, knock_used, shove_used)
+    else
+        mode_txt = "damage only"
+    end
     last_summary = string.format("%d extra enemies hit (r=%.1fm, cone=%.0f°, %s)", hits, cfg.radius, cfg.cone_deg, mode_txt)
     plog("AoE triggered: " .. last_summary .. (#info > 0 and (" | " .. table.concat(info, ", ")) or ""))
 end
@@ -373,25 +457,37 @@ local function install_hook()
     local m = td and td:get_method("onAfterCheckAttackHit")
     if not m then return end
     local ok = pcall(sdk.hook, m, function(args)
-        local ok_inner = pcall(function()
+        local ok_inner, err_inner = pcall(function()
             if not cfg.enabled then return end
             local this = sdk.to_managed_object(args[2])
             local kn = current_kick_name(this)
             if not kn then return end
             if (frame - last_trigger_frame) < 30 then return end
-            last_trigger_frame = frame
+            local di = sdk.to_managed_object(args[3])
+            if di then
+                local da = mc(di, "get_DamageAction")
+                if da then remember_damage_action(da) end
+            end
             local hi = sdk.to_managed_object(args[6])
             local dhc = hi and mc(hi, "get_DamageHitController")
             local vgo = dhc and mc(dhc, "get_GameObject")
-            local vp = vgo and world_pos(vgo)
+            if not vgo then
+                if cfg.debug_log then plog("kick hook skipped: primary victim unavailable") end
+                return
+            end
+            last_trigger_frame = frame
+            local vp = world_pos(vgo)
             local pg = get_player_go_and_mgr()
             local pp = pg and world_pos(pg)
             local tx = (vp and vp.x) or (pp and pp.x)
             local tz = (vp and vp.z) or (pp and pp.z)
-            pending = { frames = cfg.delay_frames, go = vgo, px = tx, pz = tz, kick_frame = frame }
+            pending_jobs[#pending_jobs + 1] = { frames = cfg.delay_frames, go = vgo, px = tx, pz = tz, kick_frame = frame }
             if cfg.debug_log then plog(string.format("kick hook: %s primary=%s", tostring(kn), tostring(vgo ~= nil))) end
         end)
-        if not ok_inner and cfg.debug_log then plog("hook inner error") end
+        if not ok_inner and cfg.debug_log and (frame - last_hook_error_frame) >= 300 then
+            last_hook_error_frame = frame
+            plog("hook inner error: " .. tostring(err_inner))
+        end
         return sdk.PreHookResult.CALL_ORIGINAL
     end, function(retval) return retval end)
     hooked = ok
@@ -417,23 +513,64 @@ end
 
 install_hook()
 install_final_hook()
+
 if cfg.debug_log then plog(string.format("hooks: kick=%s attackFinal=%s", tostring(hooked), tostring(hooked_final))) end
 
 -- Run on the game update thread so action requests happen in the normal action
 -- driver update context.
 re.on_application_entry("UpdateBehavior", function()
     frame = frame + 1
+    if not cfg.enabled then
+        if was_enabled then
+            pending_jobs = {}
+            pending_deaths = {}
+            check_targets = {}
+            shoves = {}
+            last_summary = "Disabled"
+        end
+        was_enabled = false
+        return
+    end
+    was_enabled = true
     if not hooked then install_hook() end
     if not hooked_final then install_final_hook() end
-    if pending then
-        if pending.frames > 0 then pending.frames = pending.frames - 1 end
-        if pending.frames <= 0 then
-            local job = pending
-            pending = nil
+    local i = 1
+    while i <= #pending_jobs do
+        local job = pending_jobs[i]
+        if job.frames > 0 then job.frames = job.frames - 1 end
+        if job.frames <= 0 then
+            table.remove(pending_jobs, i)
             local ok, err = pcall(apply_aoe, job)
             if not ok then
                 last_summary = "Error during AoE (see Debug log)"
                 plog("apply_aoe error: " .. tostring(err))
+            end
+        else
+            i = i + 1
+        end
+    end
+    if #pending_deaths > 0 then
+        for i = #pending_deaths, 1, -1 do
+            local d = pending_deaths[i]
+            if frame >= d.at then
+                local cur = tonumber(mc(d.hp, "get_CurrentHitPoint"))
+                if cur and cur > 0 then
+                    local rem = math.max(1, d.remaining or 1)
+                    local okc = pcall(function() return d.hp:call("addDamageHitPoint(System.Int32, System.Boolean, System.Boolean)", rem, false, false) end)
+                    local now = tonumber(mc(d.hp, "get_CurrentHitPoint"))
+                    if cfg.debug_log then plog(string.format("delayed lethal %s: finishing hit -%s (hp %s -> %s) ok=%s", tostring(d.label), tostring(rem), tostring(cur), tostring(now), tostring(okc))) end
+                    if now and now > 0 and (d.attempts or 0) < 2 then
+                        d.attempts = (d.attempts or 0) + 1
+                        d.remaining = now
+                        d.at = frame + 6
+                        if cfg.debug_log then plog(string.format("delayed lethal %s: target survived (hp %s), retry %d", tostring(d.label), tostring(now), d.attempts)) end
+                    else
+                        table.remove(pending_deaths, i)
+                    end
+                else
+                    table.remove(pending_deaths, i)
+                    if cfg.debug_log then plog(string.format("delayed lethal %s: target already dead/gone, skip", tostring(d.label))) end
+                end
             end
         end
     end
@@ -460,64 +597,110 @@ re.on_application_entry("LateUpdateBehavior", function()
     if #shoves == 0 then return end
     for i = #shoves, 1, -1 do
         local s = shoves[i]
-        s.t = s.t + 1
-        local p = math.min(1, s.t / s.total)
-        local ease = 1 - (1 - p) * (1 - p)
-        local x = s.sx + s.dx * s.dist * ease
-        local z = s.sz + s.dz * s.dist * ease
-        local ok = pcall(function()
-            local xf = s.go:call("get_Transform")
-            xf:call("set_Position", Vector3f.new(x, s.sy, z))
-        end)
-        if not ok or s.t >= s.total then table.remove(shoves, i) end
-    end
-end)
-
-re.on_draw_ui(function()
-    if not imgui then return end
-    if imgui.tree_node(MOD_NAME .. " v" .. VERSION) then
-        local c, v = imgui.checkbox("Enabled", cfg.enabled)
-        if c then cfg.enabled = v; save_cfg() end
-
-        c, v = imgui.checkbox("Native knockback + stagger (force enemy hit reaction)", cfg.knockback)
-        if c then cfg.knockback = v; save_cfg() end
-
-        c, v = imgui.checkbox("Fallback positional shove (only if action request fails)", cfg.shove)
-        if c then cfg.shove = v; save_cfg() end
-
-        c, v = imgui.slider_float("Fallback shove distance (m)", cfg.shove_distance, 0, 4.0, "%.1f m")
-        if c then cfg.shove_distance = clamp(v, 0, 5); save_cfg() end
-
-        c, v = imgui.slider_float("Fallback shove frames", cfg.shove_frames, 1, 30, "%.0f frames")
-        if c then cfg.shove_frames = math.floor(clamp(v, 1, 60)); save_cfg() end
-
-        c, v = imgui.slider_float("Radius (m)", cfg.radius, 0.5, 15.0, "%.1f m")
-        if c then cfg.radius = clamp(v, 0.5, 20); save_cfg() end
-
-        c, v = imgui.slider_float("Cone angle (360 = all around)", cfg.cone_deg, 30, 360, "%.0f°")
-        if c then cfg.cone_deg = clamp(v, 20, 360); save_cfg() end
-
-        c, v = imgui.slider_float("Damage per extra enemy", cfg.damage, 0, 2000, "%.0f")
-        if c then cfg.damage = clamp(v, 0, 5000); save_cfg() end
-
-        c, v = imgui.slider_float("Stagger HP per extra enemy", cfg.wince, 0, 2000, "%.0f")
-        if c then cfg.wince = clamp(v, 0, 3000); save_cfg() end
-
-        c, v = imgui.slider_float("Max extra enemies", cfg.max_targets, 1, 30, "%.0f")
-        if c then cfg.max_targets = math.floor(clamp(v, 1, 60)); save_cfg() end
-
-        c, v = imgui.slider_float("Delay after hit (frames)", cfg.delay_frames, 0, 15, "%.0f frames")
-        if c then cfg.delay_frames = math.floor(clamp(v, 0, 30)); save_cfg() end
-
-        c, v = imgui.checkbox("Debug log (writes to reframework/data/KickShockwave.log)", cfg.debug_log)
-        if c then cfg.debug_log = v; save_cfg() end
-
-        imgui.text(last_summary)
-        if cfg.debug_log then
-            for i = 1, #history do imgui.text(history[i]) end
+        local cur = s.hp and tonumber(mc(s.hp, "get_CurrentHitPoint"))
+        if not cur or cur <= 0 then
+            table.remove(shoves, i)
+        else
+            s.t = s.t + 1
+            local p = math.min(1, s.t / s.total)
+            local ease = 1 - (1 - p) * (1 - p)
+            local x = s.sx + s.dx * s.dist * ease
+            local z = s.sz + s.dz * s.dist * ease
+            local ok = pcall(function()
+                local xf = s.go:call("get_Transform")
+                xf:call("set_Position", Vector3f.new(x, s.sy, z))
+            end)
+            if not ok or s.t >= s.total then table.remove(shoves, i) end
         end
-        imgui.tree_pop()
     end
 end)
+
+local function L(zh, en)
+    if cfg.ui_lang == "en" then return en end
+    return zh
+end
+
+local function draw_panel()
+    local c, v = imgui.checkbox(L("中文界面", "Chinese UI"), cfg.ui_lang == "zh")
+    if c then cfg.ui_lang = v and "zh" or "en"; save_cfg() end
+
+    c, v = imgui.checkbox(L("独立窗口（不勾则显示在 REFramework 下拉内）", "Standalone window (off = inside REFramework dropdown)"), cfg.standalone_window)
+    if c then cfg.standalone_window = v; save_cfg() end
+
+    imgui.separator()
+
+    c, v = imgui.checkbox(L("启用", "Enabled"), cfg.enabled)
+    if c then cfg.enabled = v; save_cfg() end
+
+    c, v = imgui.checkbox(L("原生受击动作（能踹飞就踹飞，否则击退）", "Native hit reactions (launch if possible, else knockback)"), cfg.knockback)
+    if c then cfg.knockback = v; save_cfg() end
+
+    c, v = imgui.checkbox(L("踹飞优先（能踹飞用原生击飞动作，否则回退击退 Push_Down）", "Prefer launch (native launch if available, otherwise Push_Down knockback)"), cfg.launch_prefer)
+    if c then cfg.launch_prefer = v; save_cfg() end
+
+    c, v = imgui.slider_float(L("位移兜底距离（米，原生击飞/击退失败时自动推）", "Fallback shove distance (m, auto when native reaction fails)"), cfg.shove_distance, 0, 5.0, "%.1f m")
+    if c then cfg.shove_distance = clamp(v, 0, 5); save_cfg() end
+
+    c, v = imgui.slider_float(L("位移兜底帧数", "Fallback shove frames"), cfg.shove_frames, 1, 60, "%.0f frames")
+    if c then cfg.shove_frames = math.floor(clamp(v, 1, 60)); save_cfg() end
+
+    c, v = imgui.slider_float(L("作用半径（米）", "Radius (m)"), cfg.radius, 0.5, 20.0, "%.1f m")
+    if c then cfg.radius = clamp(v, 0.5, 20); save_cfg() end
+
+    c, v = imgui.slider_float(L("扇形角度（360 = 全方位）", "Cone angle (360 = all around)"), cfg.cone_deg, 20, 360, "%.0f°")
+    if c then cfg.cone_deg = clamp(v, 20, 360); save_cfg() end
+
+    c, v = imgui.slider_float(L("每个额外目标伤害", "Damage per extra enemy"), cfg.damage, 0, 5000, "%.0f")
+    if c then cfg.damage = clamp(v, 0, 5000); save_cfg() end
+
+    c, v = imgui.slider_float(L("每个额外目标硬直值", "Stagger HP per extra enemy"), cfg.wince, 0, 3000, "%.0f")
+    if c then cfg.wince = clamp(v, 0, 3000); save_cfg() end
+
+    c, v = imgui.slider_float(L("最大额外目标数", "Max extra enemies"), cfg.max_targets, 1, 60, "%.0f")
+    if c then cfg.max_targets = math.floor(clamp(v, 1, 60)); save_cfg() end
+
+    c, v = imgui.slider_float(L("命中后延迟（帧）", "Delay after hit (frames)"), cfg.delay_frames, 0, 30, "%.0f frames")
+    if c then cfg.delay_frames = math.floor(clamp(v, 0, 30)); save_cfg() end
+
+    c, v = imgui.slider_float(L("致命受击后延迟死亡（帧，0=立即）", "Death delay after lethal hit (frames, 0=instant)"), cfg.death_delay_frames, 0, 120, "%.0f frames")
+    if c then cfg.death_delay_frames = math.floor(clamp(v, 0, 120)); save_cfg() end
+
+    c, v = imgui.checkbox(L("写调试日志（reframework/data/KickShockwave.log）", "Debug log (writes to reframework/data/KickShockwave.log)"), cfg.debug_log)
+    if c then cfg.debug_log = v; save_cfg() end
+
+    imgui.text(last_summary)
+    if cfg.debug_log then
+        local first = math.max(1, #history - 11)
+        for i = first, #history do imgui.text(history[i]) end
+    end
+end
+
+local last_ui_error = nil
+local function report_ui_error(err)
+    local msg = tostring(err)
+    if msg ~= last_ui_error then
+        last_ui_error = msg
+        plog("UI error: " .. msg)
+    end
+end
+
+if re and re.on_draw_ui then
+    re.on_draw_ui(function()
+        if not imgui then return end
+        pcall(function()
+            local title = L("踢击冲击波 v" .. VERSION, MOD_NAME .. " v" .. VERSION)
+            if cfg.standalone_window then
+                imgui.begin_window(title)
+                local ok_panel, err_panel = pcall(draw_panel)
+                imgui.end_window()
+                if not ok_panel then report_ui_error(err_panel) end
+            elseif imgui.tree_node(title) then
+                local ok_panel, err_panel = pcall(draw_panel)
+                imgui.tree_pop()
+                if not ok_panel then report_ui_error(err_panel) end
+            end
+        end)
+    end)
+end
 
 plog(MOD_NAME .. " v" .. VERSION .. " loaded")
